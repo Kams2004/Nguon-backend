@@ -32,6 +32,7 @@ public class VoteService {
     private final VoteProfileRepository voteProfileRepository;
     private final EmailService emailService;
     private final EmailVerificationService emailVerificationService;
+    private final VoteEmailPolicy emailPolicy;
     private final SecureRandom random = new SecureRandom();
 
     private static VoteCategory categoryOf(VoteProfile p) {
@@ -48,10 +49,15 @@ public class VoteService {
 
     @Transactional
     public VoteOtpResponse requestOtp(Long voteProfileId, String rawEmail, String rawDeviceId) {
-        String email = normalize(rawEmail);
-        if (!EMAIL_PATTERN.matcher(email).matches()) {
+        String typed = normalize(rawEmail);
+        if (!EMAIL_PATTERN.matcher(typed).matches()) {
             return VoteOtpResponse.fail("Adresse email invalide.");
         }
+        String refusal = emailPolicy.refusal(typed);
+        if (refusal != null) {
+            return VoteOtpResponse.fail(refusal);
+        }
+        String email = VoteEmailPolicy.canonical(typed);
         String deviceId = validDeviceId(rawDeviceId);
         if (deviceId == null) {
             return VoteOtpResponse.fail("Impossible d'identifier cet appareil. Rechargez la page puis réessayez.");
@@ -68,7 +74,8 @@ public class VoteService {
         }
 
         Optional<Vote> existing = voteRepository.findByEmailAndCategory(email, category);
-        if (existing.isPresent() && existing.get().isVerified()) {
+        if ((existing.isPresent() && existing.get().isVerified())
+                || voteRepository.existsVerifiedSameInbox(email, category.name())) {
             return VoteOtpResponse.fail(emailAlreadyVoted(category));
         }
 
@@ -110,7 +117,11 @@ public class VoteService {
 
     @Transactional
     public VoteConfirmResponse confirmOtp(String rawEmail, String rawOtp, String rawDeviceId, Long voteProfileId) {
-        String email = normalize(rawEmail);
+        String typed = normalize(rawEmail);
+        // Codes are stored under the canonical address; requests made before
+        // that rule are still stored as typed.
+        String canonical = VoteEmailPolicy.canonical(typed);
+        String email = voteRepository.findAllByEmail(canonical).isEmpty() ? typed : canonical;
         String otp = rawOtp == null ? "" : rawOtp.trim();
 
         // The page sends the profile, which fixes the category. Older pages
