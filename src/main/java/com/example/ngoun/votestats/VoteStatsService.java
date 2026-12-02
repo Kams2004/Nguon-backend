@@ -36,6 +36,7 @@ public class VoteStatsService {
     private final JdbcTemplate jdbc;
     private final VoteProfileRepository profiles;
     private final PresignedUrlCache urlCache;
+    private final VoteSuspicion suspicion;
 
     @Value("${app.report-timezone:Africa/Douala}")
     private String reportZone;
@@ -46,7 +47,9 @@ public class VoteStatsService {
     public record CandidateStats(Long id, String name, String description, String photoUrl, String photoPresignedUrl,
                                  boolean published, VoteCategory category, long votes, int rank, double share,
                                  LocalDateTime firstVoteAt, LocalDateTime lastVoteAt, long votesLast24h,
-                                 List<DayCount> daily) {}
+                                 List<DayCount> daily,
+                                 /* see VoteSuspicion: suspect = jetable + doublons; toCheck is not subtracted */
+                                 long suspectVotes, long toCheckVotes, long validVotes, int validRank) {}
 
     public record CategorySummary(VoteCategory category, String label, long totalVotes, int candidates,
                                   List<DayCount> daily, List<CandidateStats> ranking) {}
@@ -54,13 +57,15 @@ public class VoteStatsService {
     public record Overview(LocalDateTime generatedAt, String timezone, long totalVotes, long codesRequested,
                            long pendingCodes, long devices, int candidates,
                            LocalDateTime firstVoteAt, LocalDateTime lastVoteAt,
-                           List<DayCount> daily, List<CandidateStats> ranking, List<CategorySummary> categories) {}
+                           List<DayCount> daily, List<CandidateStats> ranking, List<CategorySummary> categories,
+                           long suspectVotes, long toCheckVotes) {}
 
-    private record Row(long profileId, LocalDateTime verifiedAt) {}
+    private record Row(long id, long profileId, LocalDateTime verifiedAt) {}
 
     public Overview overview() {
         ZoneId zone = ZoneId.of(reportZone);
         List<Row> rows = verifiedRows(zone);
+        Map<Long, VoteSuspicion.Flag> flags = suspicion.flags();
         Map<Long, List<Row>> byProfile = new HashMap<>();
         rows.forEach(r -> byProfile.computeIfAbsent(r.profileId(), k -> new ArrayList<>()).add(r));
         List<VoteProfile> all = profiles.findAllByOrderByCreatedAtAsc();
@@ -75,7 +80,7 @@ public class VoteStatsService {
             long catTotal = catRows.size();
 
             List<CandidateStats> list = new ArrayList<>();
-            for (VoteProfile p : members) list.add(build(p, cat, byProfile.getOrDefault(p.getId(), List.of()), catTotal, zone));
+            for (VoteProfile p : members) list.add(build(p, cat, byProfile.getOrDefault(p.getId(), List.of()), catTotal, zone, flags));
             list.sort(Comparator.comparingLong(CandidateStats::votes).reversed().thenComparing(CandidateStats::name));
 
             // Competition ranking within the category: equal votes share a rank (1, 1, 3, ...).
@@ -83,7 +88,8 @@ public class VoteStatsService {
             for (int i = 0; i < list.size(); i++) {
                 CandidateStats c = list.get(i);
                 int rank = (i > 0 && list.get(i - 1).votes() == c.votes()) ? ranked.get(i - 1).rank() : i + 1;
-                ranked.add(withRank(c, rank));
+                long validAbove = list.stream().filter(o -> o.validVotes() > c.validVotes()).count();
+                ranked.add(withRank(c, rank, (int) validAbove + 1));
             }
             categories.add(new CategorySummary(cat, cat.getLabel(), catTotal, members.size(), daily(catRows), ranked));
             ranking.addAll(ranked);
@@ -98,7 +104,9 @@ public class VoteStatsService {
                 ((Number) counts.get("devices")).longValue(), all.size(),
                 rows.isEmpty() ? null : rows.get(0).verifiedAt(),
                 rows.isEmpty() ? null : rows.get(rows.size() - 1).verifiedAt(),
-                daily(rows), ranking, categories);
+                daily(rows), ranking, categories,
+                flags.values().stream().filter(f -> f.suspect).count(),
+                flags.values().stream().filter(f -> !f.suspect).count());
     }
 
     private static VoteCategory categoryOf(VoteProfile p) {
@@ -109,29 +117,33 @@ public class VoteStatsService {
         return overview().ranking().stream().filter(c -> c.id().equals(id)).findFirst();
     }
 
-    private CandidateStats build(VoteProfile p, VoteCategory category, List<Row> rows, long total, ZoneId zone) {
+    private CandidateStats build(VoteProfile p, VoteCategory category, List<Row> rows, long total, ZoneId zone,
+                                 Map<Long, VoteSuspicion.Flag> flags) {
         LocalDateTime dayAgo = LocalDateTime.now(zone).minusHours(24);
+        long suspect = rows.stream().map(r -> flags.get(r.id())).filter(f -> f != null && f.suspect).count();
+        long toCheck = rows.stream().map(r -> flags.get(r.id())).filter(f -> f != null && !f.suspect).count();
         return new CandidateStats(p.getId(), p.getName(), p.getDescription(), p.getPhotoUrl(),
                 urlCache.get(p.getPhotoUrl()), p.isPublished(), category, rows.size(), 0,
                 total == 0 ? 0 : rows.size() * 100.0 / total,
                 rows.isEmpty() ? null : rows.get(0).verifiedAt(),
                 rows.isEmpty() ? null : rows.get(rows.size() - 1).verifiedAt(),
                 rows.stream().filter(r -> r.verifiedAt().isAfter(dayAgo)).count(),
-                daily(rows));
+                daily(rows), suspect, toCheck, rows.size() - suspect, 0);
     }
 
-    private static CandidateStats withRank(CandidateStats c, int rank) {
+    private static CandidateStats withRank(CandidateStats c, int rank, int validRank) {
         return new CandidateStats(c.id(), c.name(), c.description(), c.photoUrl(), c.photoPresignedUrl(), c.published(),
-                c.category(), c.votes(), rank, c.share(), c.firstVoteAt(), c.lastVoteAt(), c.votesLast24h(), c.daily());
+                c.category(), c.votes(), rank, c.share(), c.firstVoteAt(), c.lastVoteAt(), c.votesLast24h(), c.daily(),
+                c.suspectVotes(), c.toCheckVotes(), c.validVotes(), validRank);
     }
 
     private List<Row> verifiedRows(ZoneId zone) {
         return jdbc.query(
-                "select vote_profile_id, verified_at from votes where verified and verified_at is not null order by verified_at",
+                "select id, vote_profile_id, verified_at from votes where verified and verified_at is not null order by verified_at",
                 (rs, i) -> {
                     Timestamp ts = rs.getTimestamp("verified_at");
                     LocalDateTime local = ts.toLocalDateTime().atZone(ZoneOffset.UTC).withZoneSameInstant(zone).toLocalDateTime();
-                    return new Row(rs.getLong("vote_profile_id"), local);
+                    return new Row(rs.getLong("id"), rs.getLong("vote_profile_id"), local);
                 });
     }
 

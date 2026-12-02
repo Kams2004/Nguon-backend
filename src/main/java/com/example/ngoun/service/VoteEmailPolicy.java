@@ -36,6 +36,13 @@ public class VoteEmailPolicy {
             "zoho.com", "zohomail.com", "yandex.com"
     );
 
+    private static final Set<String> PROVIDER_SET = Set.copyOf(PROVIDERS);
+
+    /** A mainstream mail provider (ignores app.vote.extra-allowed-domains). */
+    public static boolean isProvider(String domain) {
+        return PROVIDER_SET.contains(domain);
+    }
+
     /** Providers people mean when they mistype; checked in this order for a suggestion. */
     private static final List<String> SUGGESTIONS = List.of(
             "gmail.com", "icloud.com", "yahoo.fr", "yahoo.com", "outlook.com", "outlook.fr", "hotmail.com", "hotmail.fr");

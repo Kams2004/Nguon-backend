@@ -9,6 +9,7 @@ import com.example.ngoun.model.VoteCategory;
 import com.example.ngoun.model.VoteProfile;
 import com.example.ngoun.repository.VoteProfileRepository;
 import com.example.ngoun.repository.VoteRepository;
+import com.example.ngoun.votestats.VoteSuspicion;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -17,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.security.SecureRandom;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
@@ -33,6 +35,7 @@ public class VoteService {
     private final EmailService emailService;
     private final EmailVerificationService emailVerificationService;
     private final VoteEmailPolicy emailPolicy;
+    private final VoteSuspicion suspicion;
     private final SecureRandom random = new SecureRandom();
 
     private static VoteCategory categoryOf(VoteProfile p) {
@@ -194,9 +197,14 @@ public class VoteService {
     }
 
     public List<VoterDto> votersOf(Long voteProfileId) {
+        Map<Long, VoteSuspicion.Flag> flags = suspicion.flags();
         return voteRepository.findByVoteProfileIdAndVerifiedTrueOrderByVerifiedAtDesc(voteProfileId)
                 .stream()
-                .map(v -> new VoterDto(v.getEmail(), v.getVerifiedAt()))
+                .map(v -> {
+                    VoteSuspicion.Flag f = flags.get(v.getId());
+                    return new VoterDto(v.getEmail(), v.getVerifiedAt(),
+                            f == null ? null : f.name(), f == null ? null : f.label, f != null && f.suspect);
+                })
                 .toList();
     }
 
